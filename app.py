@@ -5,14 +5,16 @@ import re
 from pathlib import Path
 
 import streamlit as st
-from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+from enrichment.pipeline import enrich_evidence
+from enrichment.secrets import bootstrap_env, build_health_report, hydrate_from_key_vault
 from intel_tools import cloudflare_intel_lookup, urlscan_lookup, virustotal_lookup
 from parser import parse_eml
 
-load_dotenv()
+bootstrap_env()
+hydrate_from_key_vault()
 
 ROOT = Path(__file__).resolve().parent
 SKILL_PATH = ROOT / "SKILL.md"
@@ -21,6 +23,7 @@ SECTION_TITLES = [
     "Executive Report and 5W1H",
     "Headers and Delivery Timeline",
     "IOCs and Threat Intel",
+    "Enrichment Composite",
     "Attachments and Static Analysis",
     "Defender XDR KQL and Remediation",
 ]
@@ -237,10 +240,27 @@ def render_section(title: str, body: str, full_report: str) -> None:
 
 def investigate(raw: bytes, skill: str) -> str:
     evidence = parse_eml(raw)
+    # Deterministic always-on enrichment (keyless/local + configured keyed sources)
+    bundle = enrich_evidence(evidence)
+    st.session_state["enrichment_bundle"] = {
+        "markdown": bundle.markdown,
+        "risk_label": bundle.case_score.risk_label if bundle.case_score else "Inconclusive",
+        "score": bundle.case_score.score if bundle.case_score else 0.0,
+        "confidence": bundle.case_score.confidence if bundle.case_score else 0.0,
+        "summary": bundle.case_score.summary if bundle.case_score else "",
+    }
+
+    enrichment_context = {
+        "deterministic_enrichment_markdown": bundle.markdown,
+        "composite_risk": st.session_state["enrichment_bundle"],
+    }
     client = genai.Client(api_key=os.getenv("GEMINI_API_KEY", "").strip())
     response = client.models.generate_content(
         model="gemini-4-hydrogen",
-        contents=f"<UNTRUSTED_EMAIL_DATA>\n{json.dumps(evidence, default=str, indent=2)}\n</UNTRUSTED_EMAIL_DATA>",
+        contents=(
+            f"<UNTRUSTED_EMAIL_DATA>\n{json.dumps(evidence, default=str, indent=2)}\n</UNTRUSTED_EMAIL_DATA>\n"
+            f"<DETERMINISTIC_ENRICHMENT>\n{json.dumps(enrichment_context, default=str, indent=2)}\n</DETERMINISTIC_ENRICHMENT>"
+        ),
         config=types.GenerateContentConfig(
             system_instruction=skill,
             tools=[virustotal_lookup, urlscan_lookup, cloudflare_intel_lookup],
@@ -248,7 +268,11 @@ def investigate(raw: bytes, skill: str) -> str:
             temperature=0.1,
         ),
     )
-    return response.text or "No triage report generated."
+    narrative = response.text or "No triage report generated."
+    # Ensure enrichment section is present for the UI even if the model omits it
+    if "## Enrichment Composite" not in narrative and "## Enrichment composite" not in narrative:
+        narrative = narrative.rstrip() + "\n\n" + bundle.markdown
+    return narrative
 
 
 def main() -> None:
@@ -288,6 +312,27 @@ def main() -> None:
     points, rank, stage = case_standing(raw is not None, bool(report))
     with side.container():
         render_sidebar(points, rank, stage)
+        with st.expander("Enrichment health", expanded=False):
+            health = build_health_report()
+            configured = [p["provider"] for p in health.get("providers", []) if p.get("configured")]
+            missing_core = [
+                name
+                for name in ("VT_API_KEY", "URLSCAN_API_KEY", "CF_API_TOKEN", "CF_ACCOUNT_ID")
+                if not (health.get("secrets") or {}).get(name, {}).get("configured")
+            ]
+            st.caption("Configured providers: " + (", ".join(configured) if configured else "keyless/local only"))
+            if missing_core:
+                st.caption("Optional keys not set: " + ", ".join(missing_core))
+            st.caption(
+                "Key Vault: "
+                + ("URL configured" if health.get("key_vault", {}).get("url_configured") else "not configured")
+            )
+            enrichment_meta = st.session_state.get("enrichment_bundle") or {}
+            if enrichment_meta:
+                st.caption(
+                    f"Last composite: {enrichment_meta.get('risk_label', '—')} · "
+                    f"{enrichment_meta.get('summary', '')}"
+                )
     with header.container():
         render_summary(points, raw is not None, bool(report))
     if not report:
@@ -306,12 +351,20 @@ def main() -> None:
         "1. Executive Report & 5W1H",
         "2. Headers & Delivery Timeline",
         "3. IOCs & Threat Intel",
-        "4. Attachments & Static Analysis",
-        "5. Defender XDR KQL & Remediation",
+        "4. Enrichment Composite",
+        "5. Attachments & Static Analysis",
+        "6. Defender XDR KQL & Remediation",
     ])
     for tab, title in zip(tabs, TAB_TITLES):
         with tab:
-            render_section(title, sections.get(title, ""), report)
+            body = sections.get(title, "")
+            if title == "Enrichment Composite" and not body:
+                body = (st.session_state.get("enrichment_bundle") or {}).get("markdown") or ""
+                # Normalised heading used by the deterministic renderer
+                if body and title not in sections:
+                    alt = sections.get("Enrichment composite", "")
+                    body = body or alt
+            render_section(title, body, report)
 
 
 main()
